@@ -56,7 +56,7 @@ of the Composer documentation.
 
 ## Step 2: Enable the bundle
 
-The receipe will create a package config file under config/packages/spec_shaper_encrypt.yaml.
+The recipe will create a package config file under config/packages/spec_shaper_encrypt.yaml.
 
 If required, enable the bundle by adding it to the list of registered bundles
 in the `config/bundles.php` file of your project:

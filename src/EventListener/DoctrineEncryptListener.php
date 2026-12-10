@@ -5,12 +5,14 @@ namespace SpecShaper\EncryptBundle\EventListener;
 use Doctrine\ORM\EntityManagerInterface;
 use Doctrine\ORM\Event\OnFlushEventArgs;
 use Doctrine\ORM\Events;
+use Doctrine\ORM\Mapping\ClassMetadata;
 use Doctrine\Persistence\Event\LifecycleEventArgs;
 use Doctrine\Persistence\ObjectManager;
 use ReflectionProperty;
 use SpecShaper\EncryptBundle\Encryptors\EncryptorInterface;
 use SpecShaper\EncryptBundle\Exception\EncryptException;
 use Doctrine\Bundle\DoctrineBundle\Attribute\AsDoctrineListener;
+use WeakMap;
 
 /**
  * Doctrine event listener which encrypts/decrypts entities.
@@ -37,6 +39,9 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
      */
     protected array $encryptedFieldCache = [];
 
+    /** @var WeakMap<ClassMetadata, array<string, ReflectionProperty>> */
+    private WeakMap $encryptedEmbeddedFieldCache;
+
     private array $rawValues = [];
 
     private bool $isDisabled;
@@ -52,6 +57,7 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
     ) {
         $this->annotationArray = $annotationArray;
         $this->isDisabled = $isDisabled;
+        $this->encryptedEmbeddedFieldCache = new WeakMap();
     }
 
     public function getEncryptor(): EncryptorInterface
@@ -135,10 +141,20 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
     /**
      * Process (encrypt/decrypt) entities fields.
      */
-    protected function processFields(ObjectManager $objectManager,object $entity, bool $isEncryptOperation, bool $isInsert): bool
+    protected function processFields(ObjectManager $objectManager, object $entity, bool $isEncryptOperation, bool $isInsert): bool
     {
-        // Get the encrypted properties in the entity.
-        $properties = $this->getEncryptedFields($objectManager, $entity);
+        $meta = $objectManager->getClassMetadata(get_class($entity));
+        $properties = [];
+        foreach ($this->getEncryptedFields($objectManager, $entity) as $refProperty) {
+            $field = $refProperty->getName();
+            if (!isset($meta->embeddedClasses[$field])) {
+                $properties[$field] = $refProperty;
+            }
+        }
+
+        if ($meta->embeddedClasses) {
+            $properties += $this->getEncryptedEmbeddedFields($meta);
+        }
 
         // If no encrypted properties, return false.
         if (empty($properties)) {
@@ -147,14 +163,10 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
 
         $unitOfWork = $objectManager->getUnitOfWork();
         $oid = spl_object_id($entity);
-        $meta = $objectManager->getClassMetadata(get_class($entity));
 
-        foreach ($properties as $refProperty) {
-
-            $field = $refProperty->getName();
-
-            // Get the value in the entity.
-            $value = $refProperty->getValue($entity);
+        foreach ($properties as $field => $refProperty) {
+            $isEmbedded = str_contains($field, '.');
+            $value = $isEmbedded ? $meta->getFieldValue($entity, $field) : $refProperty->getValue($entity);
 
             // Skip any null values.
             if (null === $value) {
@@ -165,37 +177,30 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
                 throw new EncryptException('Cannot encrypt an object at '.$refProperty->class.':'.$refProperty->getName(), $value);
             }
 
-            // Encryption is fired by onFlush event, else it is an onLoad event.
-            if ($isEncryptOperation) {
-                $changeSet = $unitOfWork->getEntityChangeSet($entity);
+            if ($isEncryptOperation && !isset($unitOfWork->getEntityChangeSet($entity)[$field])) {
+                continue;
+            }
 
-                // Encrypt value only if change has been detected by Doctrine (comparing unencrypted values, see postLoad flow)
-                if (isset($changeSet[$field])) {
-                    $encryptedValue = $this->encryptor->encrypt($value, $field);
-                    $refProperty->setValue($entity, $encryptedValue);
-                    $unitOfWork->recomputeSingleEntityChangeSet($meta, $entity);
-
-                    // Will be restored during postUpdate cycle for updates, or below for inserts
-                    $this->rawValues[$oid][$field] = $value;
-                }
+            $newValue = $isEncryptOperation
+                ? $this->encryptor->encrypt($value, $field)
+                : $this->decryptValue($value, $field);
+            if ($isEmbedded) {
+                $meta->setFieldValue($entity, $field, $newValue);
             } else {
-                // Decryption is fired by onLoad and postFlush events.
-                $decryptedValue = $this->decryptValue($value, $field);
-                $refProperty->setValue($entity, $decryptedValue);
+                $refProperty->setValue($entity, $newValue);
+            }
 
+            if ($isEncryptOperation) {
+                $unitOfWork->recomputeSingleEntityChangeSet($meta, $entity);
+                $this->rawValues[$oid][$field] = $value;
+            } else {
                 // Tell Doctrine the original value was the decrypted one.
-                $unitOfWork->setOriginalEntityProperty($oid, $field, $decryptedValue);
+                $unitOfWork->setOriginalEntityProperty($oid, $field, $newValue);
             }
         }
 
-        if ($isInsert && isset($this->rawValues[$oid])) {
-            // Restore the decrypted values after the change set update
-            foreach ($this->rawValues[$oid] as $prop => $rawValue) {
-                $refProperty = $meta->getReflectionProperty($prop);
-                $refProperty->setValue($entity, $rawValue);
-            }
-
-            unset($this->rawValues[$oid]);
+        if ($isInsert) {
+            $this->restoreRawValues($objectManager, $entity);
         }
 
         return true;
@@ -203,21 +208,24 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
 
     public function postUpdate(LifecycleEventArgs $args): void
     {
-        $entity = $args->getObject();
+        $this->restoreRawValues($args->getObjectManager(), $args->getObject());
+    }
+
+    private function restoreRawValues(ObjectManager $objectManager, object $entity): void
+    {
         $oid = spl_object_id($entity);
-
-        $objectManager = $args->getObjectManager();
-
-        if (isset($this->rawValues[$oid])) {
-            $className = get_class($entity);
-            $meta = $objectManager->getClassMetadata($className);
-            foreach ($this->rawValues[$oid] as $prop => $rawValue) {
-                $refProperty = $meta->getReflectionProperty($prop);
-                $refProperty->setValue($entity, $rawValue);
-            }
-
-            unset($this->rawValues[$oid]);
+        if (!isset($this->rawValues[$oid])) {
+            return;
         }
+
+        $meta = $objectManager->getClassMetadata(get_class($entity));
+        $unitOfWork = $objectManager->getUnitOfWork();
+        foreach ($this->rawValues[$oid] as $field => $rawValue) {
+            $meta->setFieldValue($entity, $field, $rawValue);
+            $unitOfWork->setOriginalEntityProperty($oid, $field, $rawValue);
+        }
+
+        unset($this->rawValues[$oid]);
     }
 
     /**
@@ -247,6 +255,30 @@ class DoctrineEncryptListener implements DoctrineEncryptListenerInterface
         $this->encryptedFieldCache[$className] = $encryptedFields;
 
         return $encryptedFields;
+    }
+
+    /** @return array<string, ReflectionProperty> */
+    private function getEncryptedEmbeddedFields(ClassMetadata $meta): array
+    {
+        if (isset($this->encryptedEmbeddedFieldCache[$meta])) {
+            return $this->encryptedEmbeddedFieldCache[$meta];
+        }
+
+        $encryptedFields = [];
+        foreach ($meta->getFieldNames() as $field) {
+            // ORM 2 returns arrays, while ORM 3 returns mapping objects with public properties.
+            $mapping = (array) $meta->getFieldMapping($field);
+            if (!isset($mapping['originalClass'], $mapping['originalField'])) {
+                continue;
+            }
+
+            $refProperty = new ReflectionProperty($mapping['originalClass'], $mapping['originalField']);
+            if ($this->isEncryptedProperty($refProperty)) {
+                $encryptedFields[$field] = $refProperty;
+            }
+        }
+
+        return $this->encryptedEmbeddedFieldCache[$meta] = $encryptedFields;
     }
 
     private function isEncryptedProperty(ReflectionProperty $refProperty)
